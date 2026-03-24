@@ -2,39 +2,66 @@
 YouTube 검색 MCP 서버
 
 실행 방법:
-  # 1. stdio 모드 (Claude Desktop / MCP Inspector) - OPENAI_API_KEY 불필요
+  # 1. stdio 모드 (Claude Desktop / MCP Inspector 연동용)
   python -m app.search.server
 
-  # 2. SSE 모드 (FastAPI 연동, :8071)
+  # 2. SSE 모드 (FastAPI Agent 연동용, :8071)
   python -m app.search.server sse
 
-  # 3. MCP Inspector로 테스트
+  # 3. MCP Inspector로 바로 테스트
   mcp dev app/search/server.py
 """
 import sys
+import json
+import asyncio
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from openai import AsyncOpenAI
 from app.utils.youtube import (
     search_youtube as _search_youtube,
     get_video_details as _get_video_details,
     extract_video_id,
 )
+from app.schemas.schemas import VideoAnalysis
 
 load_dotenv()
 
 MCP = FastMCP(name="youtube_search_mcp_server", host="localhost", port=8071)
+_openai = AsyncOpenAI()
+
+_EXTRACT_SYSTEM = """너는 YouTube 영상 메타데이터 분석기야.
+영상 제목과 설명을 받으면 아래 JSON 형식으로만 응답해.
+{
+  "keywords": ["키워드1", "키워드2", ...],
+  "stance_score": 0.0,
+  "stance_reason": "입장 근거 한 줄"
+}
+다른 말 하지 마. JSON만."""
+
+
+async def _extract_analysis(video_id: str, title: str, description: str) -> VideoAnalysis:
+    resp = await _openai.chat.completions.create(
+        model="gpt-4.1-mini",
+        messages=[
+            {"role": "system", "content": _EXTRACT_SYSTEM},
+            {"role": "user", "content": f"제목: {title}\n설명: {description}"},
+        ],
+        max_tokens=200,
+        response_format={"type": "json_object"},
+    )
+    data = json.loads(resp.choices[0].message.content)
+    return VideoAnalysis(video_id=video_id, **data)
+
+
+def _opposition_score(source: VideoAnalysis, candidate: VideoAnalysis) -> float:
+    overlap = len(set(source.keywords) & set(candidate.keywords)) / max(len(source.keywords), 1)
+    stance_diff = abs(source.stance_score - candidate.stance_score) / 2.0
+    return round(overlap * stance_diff, 3)
 
 
 @MCP.tool()
 async def get_video_details(url: str) -> dict:
-    """YouTube URL 또는 video ID로 영상 제목과 설명을 조회한다.
-
-    Args:
-        url: YouTube URL 또는 video ID
-
-    Returns:
-        video_id, title, description을 담은 딕셔너리
-    """
+    """YouTube URL 또는 video ID로 영상 제목과 설명을 조회한다."""
     video_id = extract_video_id(url)
     return await _get_video_details(video_id)
 
@@ -56,33 +83,47 @@ async def search_youtube(
 
 
 @MCP.tool()
-async def find_opposite_videos(url: str) -> dict:
-    """YouTube URL을 받아 반대관점 후보 영상 목록을 반환한다.
-    반대관점 판단 및 스코어링은 호출한 AI가 수행한다.
+async def find_opposite_videos(url: str) -> list[dict]:
+    """YouTube URL을 받아 반대관점 영상을 opposition_score와 함께 반환한다.
 
     Args:
         url: YouTube URL 또는 video ID
 
     Returns:
-        source(원본 영상 정보) + candidates(후보 영상 50개) 딕셔너리
+        video_id, title, opposition_score를 담은 딕셔너리 리스트 (상위 5개, 점수 내림차순)
     """
-    import traceback
-    try:
-        print(f"[find_opposite_videos] url={url}", file=sys.stderr)
-        source_id = extract_video_id(url)
-        print(f"[find_opposite_videos] source_id={source_id}", file=sys.stderr)
-        source = await _get_video_details(source_id)
-        print(f"[find_opposite_videos] source fetched: {source['title']}", file=sys.stderr)
-        candidates = await _search_youtube(
-            f"{source['title']} 반대 비판",
-            max_results=50,
-            exclude_ids=[source_id],
-        )
-        print(f"[find_opposite_videos] candidates={len(candidates)}", file=sys.stderr)
-        return {"source": source, "candidates": candidates}
-    except Exception as e:
-        print(f"[find_opposite_videos] ERROR: {e}\n{traceback.format_exc()}", file=sys.stderr)
-        raise
+    source_id = extract_video_id(url)
+    source_detail = await _get_video_details(source_id)
+    source_analysis = await _extract_analysis(
+        source_id, source_detail["title"], source_detail["description"]
+    )
+
+    results = await _search_youtube(
+        f"{source_detail['title']} 반대 비판",
+        max_results=50,
+        exclude_ids=[source_id],
+    )
+
+    analyses = await asyncio.gather(*[
+        _extract_analysis(r["video_id"], r["title"], r["description"])
+        for r in results
+    ], return_exceptions=True)
+
+    scored = sorted(
+        [
+            {
+                "video_id": a.video_id,
+                "title": next(r["title"] for r in results if r["video_id"] == a.video_id),
+                "opposition_score": _opposition_score(source_analysis, a),
+            }
+            for a in analyses
+            if isinstance(a, VideoAnalysis)
+        ],
+        key=lambda x: x["opposition_score"],
+        reverse=True,
+    )
+
+    return scored[:5]
 
 
 if __name__ == "__main__":
