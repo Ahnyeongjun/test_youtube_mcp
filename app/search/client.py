@@ -1,47 +1,92 @@
 import os
-from agents import Agent, Runner, ModelSettings
-from agents.mcp import MCPServerSse
+from openai import AsyncOpenAI
 from dotenv import load_dotenv
 
 from app.schemas.schemas import SearchRequest, SearchResponse
+from app.utils.youtube import (
+    extract_video_id,
+    get_video_details,
+    search_youtube,
+)
 
 load_dotenv()
 
-MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://localhost:8071/sse")
+_openai = AsyncOpenAI()
 
-INSTRUCTION = """
-당신은 YouTube에서 특정 영상의 반대관점을 가진 영상을 찾는 전문가입니다.
 
-작업 순서:
-1. get_video_details 도구로 원본 영상의 제목과 설명을 조회
-2. 내용을 분석해 핵심 주장과 논조를 파악
-3. search_youtube 도구로 반대관점 영상 탐색 (최대 5회 시도)
-   - 반대/비판/반론 키워드를 조합해 쿼리 생성
-   - 매 검색마다 다른 쿼리 시도
-   - exclude_ids에 원본 video_id + 이전 검색에서 이미 본 video_id를 모두 전달
-4. 원본 video_id는 결과에서 반드시 제외
-5. 반드시 5개 이상의 video_id를 반환
-   - 반대관점 영상 우선
-   - 반대관점이 부족하면 비슷한 관점의 관련 영상으로 채워서 반드시 5개 맞춤
+async def _pick_candidates(source: dict, results: list[dict]) -> list[str]:
+    """snippet만 보고 반대관점 후보 video_id 최대 10개 선별."""
+    candidates_text = "\n".join(
+        f"[{r['video_id']}] {r['title']} / {r['description']}"
+        for r in results
+    )
+    prompt = f"""원본 영상:
+제목: {source['title']}
+설명: {source['description']}
 
-결과는 반드시 video_ids 리스트 형식으로만 반환하세요.
-"""
+아래 검색 결과 중 원본과 반대관점이거나 비판적인 영상의 video_id를 최대 10개 골라줘.
+반대관점이 없으면 관련 영상이라도 골라서 반드시 5개 이상 포함해.
+video_id만 콤마로 구분해서 반환해. 다른 말 하지 마.
+
+검색 결과:
+{candidates_text}"""
+
+    resp = await _openai.chat.completions.create(
+        model="gpt-4.1-mini",
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=200,
+    )
+    raw = resp.choices[0].message.content.strip()
+    return [vid.strip() for vid in raw.split(",") if vid.strip()]
+
+
+async def _final_select(source: dict, details: list[dict]) -> list[str]:
+    """전체 description 보고 최종 5개 선별."""
+    details_text = "\n\n".join(
+        f"[{d['video_id']}]\n제목: {d['title']}\n설명: {d['description']}"
+        for d in details
+    )
+    prompt = f"""원본 영상:
+제목: {source['title']}
+설명: {source['description']}
+
+아래 후보 영상 중 원본과 반대관점인 영상을 우선으로 5개 선택해.
+반대관점이 부족하면 비슷한 관점의 관련 영상으로 채워서 반드시 5개 반환해.
+video_id만 콤마로 구분해서 반환해. 다른 말 하지 마.
+
+후보 영상:
+{details_text}"""
+
+    resp = await _openai.chat.completions.create(
+        model="gpt-4.1-mini",
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=100,
+    )
+    raw = resp.choices[0].message.content.strip()
+    return [vid.strip() for vid in raw.split(",") if vid.strip()][:5]
 
 
 async def find_opposite_videos(request: SearchRequest) -> SearchResponse:
-    async with MCPServerSse(
-        name="youtube_search_mcp_server",
-        params={"url": MCP_SERVER_URL},
-    ) as mcp_server:
-        agent = Agent(
-            model="gpt-4.1",
-            model_settings=ModelSettings(tool_choice="required"),
-            instructions=INSTRUCTION,
-            mcp_servers=[mcp_server],
-            output_type=SearchResponse,
-        )
+    # 1. 원본 영상 정보 조회
+    source_id = extract_video_id(request.url)
+    source = await get_video_details(source_id)
 
-        prompt = f"다음 YouTube 영상의 반대관점 영상을 찾아주세요: {request.url}"
+    # 2. 검색 쿼리 생성 + 50개 가져오기
+    query = f"{source['title']} 반대 비판"
+    results = await search_youtube(query, max_results=50, exclude_ids=[source_id])
 
-        result = await Runner.run(agent, input=prompt)
-        return result.final_output
+    # 3. snippet 기반으로 후보 10개 추리기 (gpt-4.1-mini, 저렴)
+    candidate_ids = await _pick_candidates(source, results)
+
+    # 4. 후보 각각 전체 description 조회
+    details = []
+    for vid_id in candidate_ids:
+        try:
+            details.append(await get_video_details(vid_id))
+        except Exception:
+            pass
+
+    # 5. 전체 description 보고 최종 5개 선별 (gpt-4.1-mini)
+    final_ids = await _final_select(source, details)
+
+    return SearchResponse(video_ids=final_ids)
