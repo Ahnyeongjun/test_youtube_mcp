@@ -43,7 +43,8 @@ keyword_query: 주제 키워드 기반 광범위 탐색용 쿼리 1개. 비슷�
 다른 말 하지 마. JSON만."""
 
 _SCORE_SYSTEM = """너는 YouTube 영상 관점 분석기야.
-source 영상 정보와 후보 영상 목록을 받으면, 반대관점인 상위 5개를 골라 아래 JSON 형식으로만 응답해.
+source 영상 정보와 후보 영상 목록을 받으면, 반대관점 점수 기준으로 정렬해 반드시 5개를 아래 JSON 형식으로만 응답해.
+후보가 5개 미만이면 있는 것 전부 반환해.
 {"results": [{"video_id": "...", "opposition_score": 0.85}, ...]}
 opposition_score: 0.0(무관/동일관점) ~ 1.0(완전 반대관점). 다른 말 하지 마. JSON만."""
 
@@ -65,7 +66,7 @@ async def _extract_analysis(video_id: str, title: str, description: str) -> Vide
 async def _score_candidates(source: VideoAnalysis, candidates: list[dict]) -> list[dict]:
     source_text = f"키워드: {source.keywords}\n입장 점수: {source.stance_score} ({source.stance_reason})"
     candidate_text = "\n".join(
-        f"{i+1}. video_id={c['video_id']} 제목={c['title']}"
+        f"{i+1}. video_id={c['video_id']} 제목={c['title']} 설명={c.get('description', '')[:100]}"
         for i, c in enumerate(candidates)
     )
     resp = await _openai.chat.completions.create(
@@ -79,16 +80,20 @@ async def _score_candidates(source: VideoAnalysis, candidates: list[dict]) -> li
     )
     data = json.loads(resp.choices[0].message.content)
     results = data.get("results", [])
-    id_to_title = {c["video_id"]: c["title"] for c in candidates}
-    return [
+    id_to_info = {c["video_id"]: c for c in candidates}
+    print(f"[DEBUG] candidates: {len(candidates)}개", file=sys.stderr)
+    print(f"[DEBUG] llm returned: {len(results)}개 → {[r['video_id'] for r in results]}", file=sys.stderr)
+    filtered = [
         {
             "video_id": r["video_id"],
-            "title": id_to_title.get(r["video_id"], ""),
+            "title": id_to_info[r["video_id"]]["title"],
             "opposition_score": r["opposition_score"],
         }
         for r in results
-        if r["video_id"] in id_to_title
+        if r["video_id"] in id_to_info
     ][:5]
+    print(f"[DEBUG] after filter: {len(filtered)}개", file=sys.stderr)
+    return filtered
 
 
 @MCP.tool()
@@ -137,7 +142,7 @@ async def find_opposite_videos(url: str) -> list[dict]:
         results = await _search_youtube(query, max_results=max_results, exclude_ids=exclude)
         for r in results:
             if r["video_id"] not in collected:
-                collected[r["video_id"]] = {"video_id": r["video_id"], "title": r["title"]}
+                collected[r["video_id"]] = {"video_id": r["video_id"], "title": r["title"], "description": r["description"]}
 
     # Step 1: query1 + query2 병렬 수집
     await asyncio.gather(
@@ -145,9 +150,9 @@ async def find_opposite_videos(url: str) -> list[dict]:
         _run_query(source_analysis.opposition_queries[1], 10),
     )
 
-    # Step 2: 부족하면 keyword_query로 부족분만큼 추가
+    # Step 2: 부족하면 keyword_query로 넉넉하게 추가
     if len(collected) < 5:
-        await _run_query(source_analysis.keyword_query, 5 - len(collected))
+        await _run_query(source_analysis.keyword_query, 20)
 
     # Step 3: 일괄 스코어링 (LLM 1회)
     return await _score_candidates(source_analysis, list(collected.values()))
