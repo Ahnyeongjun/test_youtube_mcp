@@ -56,7 +56,7 @@ async def search_youtube(
 
 
 @MCP.tool()
-async def find_opposite_videos(url: str) -> list[dict]:
+async def find_opposite_videos(url: str) -> dict:
     """YouTube URL을 받아 반대관점 후보 영상 목록을 반환한다.
     반대관점 판단 및 스코어링은 호출한 AI가 수행한다.
 
@@ -64,7 +64,7 @@ async def find_opposite_videos(url: str) -> list[dict]:
         url: YouTube URL 또는 video ID
 
     Returns:
-        원본 영상 정보 + 검색된 후보 영상 50개 (video_id, title, description)
+        source(원본 영상 정보) + candidates(후보 영상 50개) 딕셔너리
     """
     import traceback
     try:
