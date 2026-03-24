@@ -66,14 +66,23 @@ async def find_opposite_videos(url: str) -> list[dict]:
     Returns:
         원본 영상 정보 + 검색된 후보 영상 50개 (video_id, title, description)
     """
-    source_id = extract_video_id(url)
-    source = await _get_video_details(source_id)
-    candidates = await _search_youtube(
-        f"{source['title']} 반대 비판",
-        max_results=50,
-        exclude_ids=[source_id],
-    )
-    return {"source": source, "candidates": candidates}
+    import traceback
+    try:
+        print(f"[find_opposite_videos] url={url}", file=sys.stderr)
+        source_id = extract_video_id(url)
+        print(f"[find_opposite_videos] source_id={source_id}", file=sys.stderr)
+        source = await _get_video_details(source_id)
+        print(f"[find_opposite_videos] source fetched: {source['title']}", file=sys.stderr)
+        candidates = await _search_youtube(
+            f"{source['title']} 반대 비판",
+            max_results=50,
+            exclude_ids=[source_id],
+        )
+        print(f"[find_opposite_videos] candidates={len(candidates)}", file=sys.stderr)
+        return {"source": source, "candidates": candidates}
+    except Exception as e:
+        print(f"[find_opposite_videos] ERROR: {e}\n{traceback.format_exc()}", file=sys.stderr)
+        raise
 
 
 if __name__ == "__main__":
