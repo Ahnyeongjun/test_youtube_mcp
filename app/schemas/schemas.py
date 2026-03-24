@@ -23,3 +23,4 @@ class VideoAnalysis(BaseModel):
     keywords: list[str]       # 핵심 키워드 (예: ["금리", "한국은행", "통화정책"])
     stance_score: float       # 주제에 대한 입장: -1.0(강한 반대) ~ 1.0(강한 찬성)
     stance_reason: str        # 점수 근거 한 줄 요약
+    search_queries: list[str] # 반대관점 검색용 쿼리 목록 (다양한 조합 3~5개)

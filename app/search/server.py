@@ -34,9 +34,18 @@ _EXTRACT_SYSTEM = """너는 YouTube 영상 메타데이터 분석기야.
 {
   "keywords": ["키워드1", "키워드2", ...],
   "stance_score": 0.0,
-  "stance_reason": "입장 근거 한 줄"
+  "stance_reason": "입장 근거 한 줄",
+  "opposition_queries": ["반대관점 쿼리1", "반대관점 쿼리2"],
+  "keyword_query": "핵심 키워드만 나열한 중립 쿼리"
 }
+opposition_queries: 반대/비판 관점 영상 탐색용 쿼리 정확히 2개. 핵심어 2~3개, 특수문자 없이.
+keyword_query: 주제 키워드 기반 광범위 탐색용 쿼리 1개. 비슷한 주제라도 찾기 위해 중립적으로.
 다른 말 하지 마. JSON만."""
+
+_SCORE_SYSTEM = """너는 YouTube 영상 관점 분석기야.
+source 영상 정보와 후보 영상 목록을 받으면, 반대관점인 상위 5개를 골라 아래 JSON 형식으로만 응답해.
+{"results": [{"video_id": "...", "opposition_score": 0.85}, ...]}
+opposition_score: 0.0(무관/동일관점) ~ 1.0(완전 반대관점). 다른 말 하지 마. JSON만."""
 
 
 async def _extract_analysis(video_id: str, title: str, description: str) -> VideoAnalysis:
@@ -53,10 +62,33 @@ async def _extract_analysis(video_id: str, title: str, description: str) -> Vide
     return VideoAnalysis(video_id=video_id, **data)
 
 
-def _opposition_score(source: VideoAnalysis, candidate: VideoAnalysis) -> float:
-    overlap = len(set(source.keywords) & set(candidate.keywords)) / max(len(source.keywords), 1)
-    stance_diff = abs(source.stance_score - candidate.stance_score) / 2.0
-    return round(overlap * stance_diff, 3)
+async def _score_candidates(source: VideoAnalysis, candidates: list[dict]) -> list[dict]:
+    source_text = f"키워드: {source.keywords}\n입장 점수: {source.stance_score} ({source.stance_reason})"
+    candidate_text = "\n".join(
+        f"{i+1}. video_id={c['video_id']} 제목={c['title']}"
+        for i, c in enumerate(candidates)
+    )
+    resp = await _openai.chat.completions.create(
+        model="gpt-4.1-mini",
+        messages=[
+            {"role": "system", "content": _SCORE_SYSTEM},
+            {"role": "user", "content": f"[source]\n{source_text}\n\n[후보]\n{candidate_text}"},
+        ],
+        max_tokens=300,
+        response_format={"type": "json_object"},
+    )
+    data = json.loads(resp.choices[0].message.content)
+    results = data.get("results", [])
+    id_to_title = {c["video_id"]: c["title"] for c in candidates}
+    return [
+        {
+            "video_id": r["video_id"],
+            "title": id_to_title.get(r["video_id"], ""),
+            "opposition_score": r["opposition_score"],
+        }
+        for r in results
+        if r["video_id"] in id_to_title
+    ][:5]
 
 
 @MCP.tool()
@@ -98,32 +130,27 @@ async def find_opposite_videos(url: str) -> list[dict]:
         source_id, source_detail["title"], source_detail["description"]
     )
 
-    results = await _search_youtube(
-        f"{source_detail['title']} 반대 비판",
-        max_results=50,
-        exclude_ids=[source_id],
+    collected: dict[str, dict] = {}
+
+    async def _run_query(query: str, max_results: int) -> None:
+        exclude = [source_id, *collected.keys()]
+        results = await _search_youtube(query, max_results=max_results, exclude_ids=exclude)
+        for r in results:
+            if r["video_id"] not in collected:
+                collected[r["video_id"]] = {"video_id": r["video_id"], "title": r["title"]}
+
+    # Step 1: query1 + query2 병렬 수집
+    await asyncio.gather(
+        _run_query(source_analysis.opposition_queries[0], 10),
+        _run_query(source_analysis.opposition_queries[1], 10),
     )
 
-    analyses = await asyncio.gather(*[
-        _extract_analysis(r["video_id"], r["title"], r["description"])
-        for r in results
-    ], return_exceptions=True)
+    # Step 2: 부족하면 keyword_query로 부족분만큼 추가
+    if len(collected) < 5:
+        await _run_query(source_analysis.keyword_query, 5 - len(collected))
 
-    scored = sorted(
-        [
-            {
-                "video_id": a.video_id,
-                "title": next(r["title"] for r in results if r["video_id"] == a.video_id),
-                "opposition_score": _opposition_score(source_analysis, a),
-            }
-            for a in analyses
-            if isinstance(a, VideoAnalysis)
-        ],
-        key=lambda x: x["opposition_score"],
-        reverse=True,
-    )
-
-    return scored[:5]
+    # Step 3: 일괄 스코어링 (LLM 1회)
+    return await _score_candidates(source_analysis, list(collected.values()))
 
 
 if __name__ == "__main__":
