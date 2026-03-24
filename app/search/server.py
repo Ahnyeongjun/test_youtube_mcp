@@ -28,7 +28,14 @@ load_dotenv()
 
 MCP = FastMCP(name="youtube_search_mcp_server", host="localhost", port=8071)
 _openai = AsyncOpenAI()
-_semaphore = asyncio.Semaphore(10)  # OpenAI 동시 요청 최대 10개
+_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    global _semaphore
+    if _semaphore is None:
+        _semaphore = asyncio.Semaphore(10)
+    return _semaphore
 
 _EXTRACT_SYSTEM = """너는 YouTube 영상 메타데이터 분석기야.
 영상 제목과 설명을 받으면 아래 JSON 형식으로만 응답해.
@@ -41,7 +48,7 @@ _EXTRACT_SYSTEM = """너는 YouTube 영상 메타데이터 분석기야.
 
 
 async def _extract_analysis(video_id: str, title: str, description: str) -> VideoAnalysis:
-    async with _semaphore:
+    async with _get_semaphore():
         resp = await _openai.chat.completions.create(
             model="gpt-4.1-mini",
             messages=[
